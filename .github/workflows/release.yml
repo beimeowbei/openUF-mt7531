@@ -103,6 +103,9 @@ jobs:
             *)       tag="$GITHUB_REF_NAME" ;;
           esac
           version="${tag#v}"
+          # A fork suffix (v0.1.0-mt7531) names the release; the package
+          # version is the numeric part, which release-archive.sh requires.
+          version="${version%%-*}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
