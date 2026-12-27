@@ -181,6 +181,16 @@ end
 -- Google Home stereo pair on the same radio could no longer find each
 -- other, for eleven days, while every other BSS on both APs was fine.
 -- Nothing in OpenWrt re-checks the flags, so this does.
+--
+-- The exception: a BSS where the controller's Client Isolation is on
+-- (wireless.<n>.l2_isolation -> UCI `isolate`) wants the exact opposite.
+-- hostapd's conf cannot tell forced ap_isolate from requested ap_isolate,
+-- so the requested set is read back from netifd/UCI (user_isolated_ifnames)
+-- and those BSSes are skipped here; instead their bridge port is held at
+-- hairpin_mode=0 + isolated=1, which is what makes same-VLAN clients
+-- actually unable to reach each other. Seen live 2026-12-27 on a Buffalo
+-- WSR-3200AX4S: Multicast Enhancement + Client Isolation on one SSID, and
+-- the hairpin repair silently undid the isolation.
 
 M._list_hostapd_confs = function()
 	local p = io.popen("ls /var/run/hostapd-*.conf 2>/dev/null")
@@ -192,6 +202,13 @@ M._list_hostapd_confs = function()
 end
 
 M._read = util.read_file
+M._popen = util.popen
+M._decode = function(s)
+	local ok, cjson = pcall(require, "cjson")
+	if not ok then return nil end
+	local ok2, t = pcall(cjson.decode, s or "")
+	return ok2 and type(t) == "table" and t or nil
+end
 
 M._write = function(path, value)
 	local f = io.open(path, "w")
@@ -217,14 +234,65 @@ function M.parse_hostapd_bsses(text)
 	return out
 end
 
+-- UCI wireless sections whose `isolate` option is on: the controller asked
+-- for Client Isolation on those WLANs (ucihelper writes the option from
+-- wireless.<n>.l2_isolation). Returns a set of section names.
+function M.parse_uci_isolated(text)
+	local out, section = {}, nil
+	for line in ((text or "") .. "\n"):gmatch("([^\n]*)\n") do
+		local name = line:match("^%s*config%s+%S+%s+'([^']+)'")
+			or line:match('^%s*config%s+%S+%s+"([^"]+)"')
+		if name then
+			section = name
+		else
+			local v = line:match("^%s*option%s+isolate%s+'([^']*)'")
+				or line:match('^%s*option%s+isolate%s+"([^"]*)"')
+			if section and (v == "1" or v == "true" or v == "yes" or v == "on") then
+				out[section] = true
+			end
+		end
+	end
+	return out
+end
+
+-- Live netdev names of the BSSes under requested Client Isolation. netifd
+-- maps section -> ifname (and echoes the config, isolate included, on some
+-- builds); /etc/config/wireless is the authority for the option itself.
+-- An unreadable status returns an empty set: the hairpin repair then runs
+-- as before rather than guessing which BSS the user meant to isolate.
+function M.user_isolated_ifnames()
+	local t = M._decode(M._popen("ubus call network.wireless status 2>/dev/null") or "")
+	if not t then return {} end
+	local sections = M.parse_uci_isolated(M._read("/etc/config/wireless"))
+	local out = {}
+	for _, r in pairs(t) do
+		if type(r) == "table" and type(r.interfaces) == "table" then
+			for _, i in ipairs(r.interfaces) do
+				if type(i) == "table" and type(i.ifname) == "string"
+					and valid_ifname(i.ifname) then
+					local cfg = type(i.config) == "table" and i.config or {}
+					local iso = cfg.isolate
+					if iso == 1 or iso == "1" or iso == true
+						or (type(i.section) == "string" and sections[i.section]) then
+						out[i.ifname] = true
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
 -- The brport flags each force-isolated, bridged BSS needs: hairpin_mode
 -- always, proxyarp_wifi only with proxy_arp (hostapd sets it for nothing
--- else).
-function M.hairpin_wants(bsses)
+-- else). BSSes under requested Client Isolation are not force-isolated in
+-- the sense that matters here and are left out entirely.
+function M.hairpin_wants(bsses, user_isolated)
 	local wants = {}
 	for _, b in ipairs(bsses or {}) do
 		local mc, pa = b.multicast_to_unicast == "1", b.proxy_arp == "1"
-		if b.ap_isolate == "1" and (mc or pa) and (b.bridge or "") ~= "" then
+		if b.ap_isolate == "1" and (mc or pa) and (b.bridge or "") ~= ""
+			and not (user_isolated and user_isolated[b.ifname]) then
 			if valid_ifname(b.ifname) then
 				wants[#wants + 1] = {ifname = b.ifname, proxyarp = pa}
 			else
@@ -235,31 +303,76 @@ function M.hairpin_wants(bsses)
 	return wants
 end
 
+-- Bridged BSSes under requested Client Isolation: their bridge port must
+-- stay hairpin_mode=0 (no station-to-station relay through the bridge) and
+-- isolated=1 (no forwarding to other isolated ports).
+function M.isolation_wants(bsses, user_isolated)
+	local wants = {}
+	for _, b in ipairs(bsses or {}) do
+		if user_isolated and user_isolated[b.ifname] and (b.bridge or "") ~= "" then
+			if valid_ifname(b.ifname) then
+				wants[#wants + 1] = {ifname = b.ifname}
+			else
+				io.stderr:write("l2guard: ignoring odd interface name " .. ("%q"):format(tostring(b.ifname)) .. "\n")
+			end
+		end
+	end
+	return wants
+end
+
 -- Re-assert the flags wherever they have gone missing. Writes only a flag
--- that reads back other than 1, and says so: a correction is the OpenWrt
--- race having happened, which should stay visible. Returns the number of
--- flags rewritten.
+-- that reads back other than wanted, and says so: a correction is the
+-- OpenWrt race (or the old hairpin repair) having happened, which should
+-- stay visible. Returns the number of flags rewritten.
 function M.reconcile_hairpin()
 	local bsses = {}
 	for _, path in ipairs(M._list_hostapd_confs()) do
 		for _, b in ipairs(M.parse_hostapd_bsses(M._read(path))) do bsses[#bsses + 1] = b end
 	end
+	local user_isolated = M.user_isolated_ifnames()
 	local fixed = 0
-	for _, w in ipairs(M.hairpin_wants(bsses)) do
-		local base = "/sys/class/net/" .. w.ifname .. "/brport/"
-		local flags = {"hairpin_mode"}
-		if w.proxyarp then flags[2] = "proxyarp_wifi" end
-		for _, flag in ipairs(flags) do
-			local cur = M._read(base .. flag)
-			-- nil: the port is not enslaved (yet) -- nothing to fix.
-			if cur and cur:match("^%s*(%d+)") ~= "1" then
-				if M._write(base .. flag, "1") then
-					fixed = fixed + 1
-					io.stderr:write("openuf: l2guard: re-asserted " .. flag .. " on " .. w.ifname
-						.. " (ap_isolate is forced on; clients of this BSS could not reach each other)\n")
-				else
-					io.stderr:write("openuf: l2guard: could not set " .. flag .. " on " .. w.ifname .. "\n")
-				end
+	local function assert_flag(ifname, flag, want, why)
+		local path = "/sys/class/net/" .. ifname .. "/brport/" .. flag
+		local cur = M._read(path)
+		-- nil: the port is not enslaved (yet) -- nothing to fix.
+		if cur and cur:match("^%s*(%d+)") ~= want then
+			if M._write(path, want) then
+				fixed = fixed + 1
+				io.stderr:write("openuf: l2guard: re-asserted " .. flag .. "=" .. want
+					.. " on " .. ifname .. " (" .. why .. ")\n")
+			else
+				io.stderr:write("openuf: l2guard: could not set " .. flag .. " on " .. ifname .. "\n")
+			end
+		end
+	end
+	for _, w in ipairs(M.hairpin_wants(bsses, user_isolated)) do
+		assert_flag(w.ifname, "hairpin_mode", "1",
+			"ap_isolate is forced on; clients of this BSS could not reach each other")
+		if w.proxyarp then
+			assert_flag(w.ifname, "proxyarp_wifi", "1",
+				"ap_isolate is forced on; clients of this BSS could not reach each other")
+		end
+	end
+	for _, w in ipairs(M.isolation_wants(bsses, user_isolated)) do
+		assert_flag(w.ifname, "hairpin_mode", "0",
+			"Client Isolation is on; the bridge must not relay station-to-station")
+		assert_flag(w.ifname, "isolated", "1",
+			"Client Isolation is on; the bridge must not relay station-to-station")
+	end
+	-- The reverse, so the controller toggle is symmetric: a bridged BSS
+	-- without requested Client Isolation must not keep a stale isolated=1
+	-- from when it had it, and without Multicast Enhancement/Proxy ARP
+	-- forcing ap_isolate its hairpin goes back to the kernel default 0
+	-- (station-to-station then happens in the driver, not the bridge).
+	for _, b in ipairs(bsses) do
+		if (b.bridge or "") ~= "" and valid_ifname(b.ifname)
+			and not (user_isolated and user_isolated[b.ifname]) then
+			assert_flag(b.ifname, "isolated", "0",
+				"Client Isolation is off; clearing the stale bridge isolation")
+			if not (b.ap_isolate == "1"
+				and (b.multicast_to_unicast == "1" or b.proxy_arp == "1")) then
+				assert_flag(b.ifname, "hairpin_mode", "0",
+					"Client Isolation is off; hairpin back to the kernel default")
 			end
 		end
 	end

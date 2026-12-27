@@ -226,7 +226,8 @@ return {
 			local files = {["/var/run/hostapd-phy0.conf"] = HOSTAPD_PHY0, ["/var/run/hostapd-phy1.conf"] = HOSTAPD_PHY1,
 				["/var/run/hostapd-phy2.conf"] = MCAST_ONLY}
 			local writes = {}
-			local orig = {list = l2guard._list_hostapd_confs, read = l2guard._read, write = l2guard._write}
+			local orig = {list = l2guard._list_hostapd_confs, read = l2guard._read, write = l2guard._write, popen = l2guard._popen}
+			l2guard._popen = function() return "" end
 			l2guard._list_hostapd_confs = function() return {"/var/run/hostapd-phy0.conf", "/var/run/hostapd-phy1.conf",
 				"/var/run/hostapd-phy2.conf"} end
 			l2guard._read = function(p) return files[p] or sysfs[p] end
@@ -236,20 +237,21 @@ return {
 				first = l2guard.reconcile_hairpin()
 				second = l2guard.reconcile_hairpin()
 			end)
-			l2guard._list_hostapd_confs, l2guard._read, l2guard._write = orig.list, orig.read, orig.write
+			l2guard._list_hostapd_confs, l2guard._read, l2guard._write, l2guard._popen = orig.list, orig.read, orig.write, orig.popen
 
 			assert_eq(first, 2, "both lost flags on phy0-ap0")
 			assert_eq(table.concat(writes, ","),
 				"/sys/class/net/phy0-ap0/brport/hairpin_mode,/sys/class/net/phy0-ap0/brport/proxyarp_wifi",
 				"intact phy1-ap0, the un-forced IoT BSS phy1-ap1 and mcast-only phy2-ap0's proxyarp_wifi untouched")
 			assert_eq(second, 0, "idempotent")
-			assert_contains(out, "re-asserted hairpin_mode on phy0-ap0", "the correction is logged")
+			assert_contains(out, "re-asserted hairpin_mode=1 on phy0-ap0", "the correction is logged")
 		end
 	},
 	{
 		name = "l2guard: reconcile_hairpin skips a port that is not enslaved and reports a failed write",
 		fn = function()
-			local orig = {list = l2guard._list_hostapd_confs, read = l2guard._read, write = l2guard._write}
+			local orig = {list = l2guard._list_hostapd_confs, read = l2guard._read, write = l2guard._write, popen = l2guard._popen}
+			l2guard._popen = function() return "" end
 			l2guard._list_hostapd_confs = function() return {"c"} end
 			local sysfs = {}
 			l2guard._read = function(p) if p == "c" then return HOSTAPD_PHY0 end return sysfs[p] end
@@ -260,7 +262,7 @@ return {
 				sysfs["/sys/class/net/phy0-ap0/brport/hairpin_mode"] = "0"
 				n_fail = l2guard.reconcile_hairpin()
 			end)
-			l2guard._list_hostapd_confs, l2guard._read, l2guard._write = orig.list, orig.read, orig.write
+			l2guard._list_hostapd_confs, l2guard._read, l2guard._write, l2guard._popen = orig.list, orig.read, orig.write, orig.popen
 			assert_eq(n_absent, 0, "no brport: nothing to do")
 			assert_eq(n_fail, 0, "a failed write is not counted")
 			assert_contains(out, "could not set hairpin_mode on phy0-ap0", "and is reported")
@@ -280,6 +282,117 @@ return {
 			io.popen = orig
 			assert_contains(cmd, "/var/run/hostapd-*.conf", "any radio name")
 			assert_true(cmd:find("hostapd-phy", 1, true) == nil, "not just phyN")
+		end
+	},
+	{
+		name = "l2guard: parse_uci_isolated picks only sections with isolate on",
+		fn = function()
+			local got = l2guard.parse_uci_isolated(table.concat({
+				"config wifi-iface 'openuf_radio1_0x0'",
+				"\toption ssid '0x0'",
+				"\toption isolate '1'",
+				"config wifi-iface 'openuf_radio1_home'",
+				"\toption ssid 'Home'",
+				"\toption isolate '0'",
+				"config wifi-device 'radio1'",
+			}, "\n"))
+			assert_true(got.openuf_radio1_0x0, "isolate=1 section")
+			assert_eq(got.openuf_radio1_home, nil, "isolate=0 section left out")
+			assert_eq(next(l2guard.parse_uci_isolated(nil)), nil, "nil input")
+		end
+	},
+	{
+		name = "l2guard: requested Client Isolation wins over the hairpin repair",
+		fn = function()
+			-- Multicast Enhancement + Client Isolation on one SSID (Buffalo
+			-- WSR-3200AX4S, 2026-12-27): ap_isolate=1 and
+			-- multicast_to_unicast=1, but the user asked for isolation, so
+			-- hairpin must go OFF and the bridge port isolated, not on.
+			local bsses = {
+				{ifname = "wl1-ap0", ap_isolate = "1", multicast_to_unicast = "1", proxy_arp = "0", bridge = "br-lan"},
+				{ifname = "wl1-ap1", ap_isolate = "1", multicast_to_unicast = "1", proxy_arp = "0", bridge = "br-lan"},
+			}
+			local user = {["wl1-ap0"] = true}
+			local hw = l2guard.hairpin_wants(bsses, user)
+			assert_eq(#hw, 1, "only the non-isolated BSS gets hairpin")
+			assert_eq(hw[1].ifname, "wl1-ap1", "the other BSS")
+			local iw = l2guard.isolation_wants(bsses, user)
+			assert_eq(#iw, 1, "the isolated BSS is held isolated")
+			assert_eq(iw[1].ifname, "wl1-ap0", "the isolated BSS")
+		end
+	},
+	{
+		name = "l2guard: reconcile_hairpin holds a Client Isolation BSS at hairpin=0, isolated=1",
+		fn = function()
+			local conf = "interface=wl1-ap0\nap_isolate=1\nbridge=br-lan\nmulticast_to_unicast=1\nproxy_arp=0\n"
+			local uci = "config wifi-iface 'openuf_radio1_0x0'\n\toption isolate '1'\n"
+			local sysfs = {
+				["/sys/class/net/wl1-ap0/brport/hairpin_mode"] = "1\n",
+				["/sys/class/net/wl1-ap0/brport/isolated"] = "0\n",
+			}
+			local writes = {}
+			local orig = {list = l2guard._list_hostapd_confs, read = l2guard._read,
+				write = l2guard._write, popen = l2guard._popen, decode = l2guard._decode}
+			l2guard._list_hostapd_confs = function() return {"c"} end
+			l2guard._read = function(p)
+				if p == "c" then return conf end
+				if p == "/etc/config/wireless" then return uci end
+				return sysfs[p]
+			end
+			l2guard._write = function(p, v) writes[#writes + 1] = p .. "=" .. v; sysfs[p] = v .. "\n"; return true end
+			l2guard._popen = function() return "{}" end
+			l2guard._decode = function()
+				return {radio1 = {interfaces = {
+					{ifname = "wl1-ap0", section = "openuf_radio1_0x0", config = {mode = "ap"}},
+				}}}
+			end
+			local first, second
+			local out = with_stderr(function()
+				first = l2guard.reconcile_hairpin()
+				second = l2guard.reconcile_hairpin()
+			end)
+			l2guard._list_hostapd_confs, l2guard._read, l2guard._write =
+				orig.list, orig.read, orig.write
+			l2guard._popen, l2guard._decode = orig.popen, orig.decode
+			assert_eq(first, 2, "hairpin off and isolated on")
+			assert_eq(table.concat(writes, ","),
+				"/sys/class/net/wl1-ap0/brport/hairpin_mode=0,/sys/class/net/wl1-ap0/brport/isolated=1",
+				"exactly those two writes")
+			assert_eq(second, 0, "idempotent")
+			assert_contains(out, "Client Isolation is on", "the correction is logged")
+		end
+	},
+	{
+		name = "l2guard: turning Client Isolation off clears isolated and hairpin again",
+		fn = function()
+			-- Symmetric toggle: the BSS had isolation (stale isolated=1,
+			-- hairpin=1 left by the old repair), the controller turned it
+			-- off and Multicast Enhancement is off too, so both flags go
+			-- back to the kernel defaults.
+			local conf = "interface=wl1-ap0\nap_isolate=0\nbridge=br-lan\nmulticast_to_unicast=0\nproxy_arp=0\n"
+			local sysfs = {
+				["/sys/class/net/wl1-ap0/brport/hairpin_mode"] = "1\n",
+				["/sys/class/net/wl1-ap0/brport/isolated"] = "1\n",
+			}
+			local writes = {}
+			local orig = {list = l2guard._list_hostapd_confs, read = l2guard._read,
+				write = l2guard._write, popen = l2guard._popen}
+			l2guard._list_hostapd_confs = function() return {"c"} end
+			l2guard._read = function(p) if p == "c" then return conf end return sysfs[p] end
+			l2guard._write = function(p, v) writes[#writes + 1] = p .. "=" .. v; sysfs[p] = v .. "\n"; return true end
+			l2guard._popen = function() return "" end
+			local first, second
+			with_stderr(function()
+				first = l2guard.reconcile_hairpin()
+				second = l2guard.reconcile_hairpin()
+			end)
+			l2guard._list_hostapd_confs, l2guard._read, l2guard._write, l2guard._popen =
+				orig.list, orig.read, orig.write, orig.popen
+			assert_eq(first, 2, "both stale flags cleared")
+			assert_eq(table.concat(writes, ","),
+				"/sys/class/net/wl1-ap0/brport/isolated=0,/sys/class/net/wl1-ap0/brport/hairpin_mode=0",
+				"exactly those two writes")
+			assert_eq(second, 0, "idempotent")
 		end
 	},
 }
